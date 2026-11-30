@@ -4,6 +4,7 @@ import test from "node:test";
 import express from "express";
 
 import {
+  Store,
   createDual402,
   dualDiscovery,
   paidRoute,
@@ -11,6 +12,7 @@ import {
 
 const VALID_CONFIG = {
   mpp: {
+    store: Store.memory(),
     currency: "0x20c0000000000000000000000000000000000000",
     recipient: "0x000000000000000000000000000000000000dEaD",
     secretKey: "a".repeat(64),
@@ -50,7 +52,7 @@ function makePaymentSignature({
         asset,
         payTo,
         maxTimeoutSeconds: 300,
-        extra: { name: "USD Coin", version: "2" },
+        extra: { name: network === "eip155:84532" ? "USDC" : "USD Coin", version: "2" },
       },
       payload: {
         authorization,
@@ -560,7 +562,7 @@ test("dualDiscovery publishes Bazaar-style x402 resource metadata", async () => 
       asset: dual._x402Asset,
       payTo: VALID_CONFIG.x402.payTo,
       maxTimeoutSeconds: 300,
-      extra: { name: "USD Coin", version: "2" },
+      extra: { name: "USDC", version: "2" },
       resource: "https://api.example/quote",
       description: "Fetch a paid market quote.",
     },
@@ -876,6 +878,7 @@ test("verified x402 requests use CDP body shape without implicit Bazaar discover
     assert.equal(receipt.success, true);
     assert.equal(receipt.network, "eip155:8453");
     assert.equal(receipt.txHash, `0x${"a".repeat(64)}`);
+    assert.equal(receipt.transaction, receipt.txHash);
   } finally {
     global.fetch = originalFetch;
   }
@@ -952,7 +955,14 @@ test("Express app performs full unpaid challenge then x402 paid retry flow", asy
       }
       return fakeFetchResponse({
         ok: true,
-        json: { success: true, transaction: `0x${"d".repeat(64)}` },
+        json: {
+          success: true,
+          transaction: `0x${"d".repeat(64)}`,
+          network: VALID_CONFIG.x402.network,
+          payer: "0x1111111111111111111111111111111111111111",
+          amount: "20000",
+          extensions: { example: { id: "buyer-visible" } },
+        },
         headers: { "extension-responses": extensionResponses },
       });
     }
@@ -1024,9 +1034,11 @@ test("Express app performs full unpaid challenge then x402 paid retry flow", asy
     assert.equal(receipt.success, true);
     assert.equal(receipt.network, VALID_CONFIG.x402.network);
     assert.equal(receipt.txHash, `0x${"d".repeat(64)}`);
-    assert.deepEqual(receipt.extensionResponses, {
-      bazaar: { status: "processing" },
-    });
+    assert.equal(receipt.transaction, receipt.txHash);
+    assert.equal(receipt.amount, "20000");
+    assert.equal(receipt.payer, "0x1111111111111111111111111111111111111111");
+    assert.deepEqual(receipt.extensions, { example: { id: "buyer-visible" } });
+    assert.equal(receipt.extensionResponses, undefined);
   } finally {
     global.fetch = originalFetch;
     await closeServer(server);
@@ -1081,6 +1093,66 @@ test("x402 settlement is blocking by default", async () => {
     assert.equal(receipt.txHash, `0x${"b".repeat(64)}`);
   } finally {
     global.fetch = originalFetch;
+  }
+});
+
+test("x402 blocks declined, pending and unconfirmed settlements", async (t) => {
+  const network = VALID_CONFIG.x402.network;
+  const pendingTx = `0x${"d".repeat(64)}`;
+  const declined = { success: false, errorReason: "insufficient_funds", transaction: "", network };
+  const pending = { success: false, errorReason: "settlement_pending", transaction: pendingTx, network };
+  const cases = [
+    { name: "HTTP 200 with a declined settlement", status: 200, body: declined, expected: 402 },
+    { name: "HTTP 400 with a pending settlement", status: 400, body: pending, expected: 402 },
+    { name: "HTTP 200 with malformed JSON", status: 200, expected: 502 },
+    { name: "HTTP 200 missing the settlement outcome", status: 200, body: { transaction: pendingTx }, expected: 502 },
+    { name: "HTTP 200 with a success for a different network", status: 200, body: { success: true, transaction: pendingTx, network: "eip155:1" }, expected: 502 },
+    { name: "unstructured facilitator error", status: 503, expected: 502 },
+  ];
+  for (const entry of cases) {
+    await t.test(entry.name, async (t) => {
+      const handler = createDual402(VALID_CONFIG).charge({ amount: "0.02" });
+      t.mock.method(globalThis, "fetch", async (url) => {
+        if (String(url).endsWith("/verify")) return Response.json({ isValid: true });
+        return new Response(entry.body ? JSON.stringify(entry.body) : "unexpected response", { status: entry.status });
+      });
+      const res = makeRes();
+      await handler(makeReq({ headers: { "payment-signature": makePaymentSignature() } }), res,
+        () => assert.fail("protected handler must wait for confirmed settlement"));
+      assert.equal(res.statusCode, entry.expected);
+      const receipt = headerValue(res.headers, "payment-response");
+      assert.equal(headerValue(res.headers, "payment-required"), undefined);
+      if (entry.expected === 402) {
+        const result = decodeBase64Json(receipt);
+        assert.equal(result.success, false);
+        assert.equal(result.errorReason, entry.body.errorReason);
+        assert.equal(result.transaction, entry.body.transaction);
+        assert.equal(result.network, network);
+      } else {
+        assert.equal(receipt, undefined);
+      }
+    });
+  }
+});
+
+test("nonblocking x402 sends no settlement receipt from verification", async (t) => {
+  const handler = createDual402(VALID_CONFIG).charge({ amount: "0.02", waitForSettle: false });
+  const network = VALID_CONFIG.x402.network;
+  const hash = `0x${"e".repeat(64)}`;
+  const settlement = Promise.withResolvers();
+  t.mock.method(globalThis, "fetch", async (url) => String(url).endsWith("/verify")
+    ? Response.json({ isValid: true, txHash: hash })
+    : settlement.promise);
+  const res = makeRes();
+  let served = false;
+  try {
+    await handler(makeReq({ headers: { "payment-signature": makePaymentSignature() } }), res,
+      () => { served = true; });
+    assert.equal(served, true);
+    assert.equal(headerValue(res.headers, "payment-response"), undefined);
+  } finally {
+    settlement.resolve(Response.json({ success: true, transaction: hash, network }));
+    await new Promise((resolve) => setImmediate(resolve));
   }
 });
 

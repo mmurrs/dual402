@@ -30,13 +30,13 @@
     "build": "npm run clean && tsc",
     "dev": "tsc --watch",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --test tests/dual402.smoke.mjs",
+    "test": "npm run build && node --test tests/dual402.smoke.mjs tests/mpp-compat.test.mjs",
     "check": "npm run typecheck && npm run test",
     "prepack": "npm run build",
     "prepare": "npm run build"
   },
   "dependencies": {
-    "mppx": "0.6.27"
+    "mppx": "0.22.2"
   },
   "engines": {
     "node": ">=22"

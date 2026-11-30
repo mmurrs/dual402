@@ -20,6 +20,7 @@ import {
   resolveX402Config,
 } from "./config.js";
 export { dualDiscovery, paidRoute } from "./discovery.js";
+export { Store, type MppReplayStore } from "./store.js";
 export type { JsonSchema } from "./internal/x402.js";
 export { maskHex } from "./internal/x402.js";
 export { parseCdpPrivateKey } from "./internal/cdp.js";
@@ -72,13 +73,12 @@ export function createDual402(config: Dual402Config): Dual402Instance {
   assertDual402Config(config);
   const mppRealm = resolveMppRealm(config);
   const mppx = Mppx.create({
-    methods: [
-      tempo.charge({
-        currency: config.mpp.currency,
-        recipient: config.mpp.recipient,
-        ...(config.mpp.testnet && { testnet: true }),
-      }),
-    ],
+    methods: tempo.charge({
+      currencies: [config.mpp.currency],
+      recipient: config.mpp.recipient,
+      testnet: config.mpp.testnet,
+      store: config.mpp.store,
+    }),
     secretKey: config.mpp.secretKey,
     ...(mppRealm && { realm: mppRealm }),
   });

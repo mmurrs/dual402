@@ -32,6 +32,8 @@ const cdpAuth =
 
 const dual = createDual402({
   mpp: {
+    // Local demo. In production set `store` to a shared atomic replay store
+    // such as Store.postgres(pool), as shown in the README.
     currency: requiredEnv("USDC_TEMPO"),
     recipient: requiredEnv("MPP_RECIPIENT"),
     secretKey: requiredEnv("MPP_SECRET_KEY"),
