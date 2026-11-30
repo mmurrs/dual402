@@ -1,4 +1,7 @@
 import type { Request, RequestHandler } from "express";
+import onHeaders from "on-headers";
+import { createLookupRetry, retryHeader } from "./internal/lookup-retry.js";
+import type { MppReplayStore } from "./store.js";
 
 import {
   buildAcceptsEntry,
@@ -19,12 +22,16 @@ import type { ChargeOptions, DualChargeHandler, OnVerify, ResolvedX402Config } f
 type ChargeFactoryArgs = {
   mppx: any;
   x402Config: ResolvedX402Config;
+  replayStore?: MppReplayStore;
+  retrySecret: string;
   getOnVerify?: () => OnVerify | undefined;
 };
 
 export function createChargeFactory({
   mppx,
   x402Config,
+  replayStore,
+  retrySecret,
   getOnVerify,
 }: ChargeFactoryArgs): (opts: ChargeOptions) => DualChargeHandler {
   return function charge(opts: ChargeOptions): DualChargeHandler {
@@ -34,6 +41,9 @@ export function createChargeFactory({
 
     const mppCharge = (mppx as any).charge({ amount, description }) as RequestHandler;
     const amountRaw = toSmallestUnit(amount, 6);
+    const retry = createLookupRetry(opts, replayStore, retrySecret, [
+      x402Config.network, x402Config.asset, x402Config.payTo, amountRaw,
+    ]);
 
     const handler: DualChargeHandler = async (req, res, next) => {
       const route =
@@ -58,7 +68,8 @@ export function createChargeFactory({
         handler._dualBazaarByMethod?.[method] ??
         handler._dualBazaar;
       const tags = handler._dualTagsByRoute?.[routeKey] ?? handler._dualTags;
-      const resourceUrl = `${resolveBaseUrl(req)}${route}`;
+      const origin = resolveBaseUrl(req);
+      const resourceUrl = `${origin}${route}`;
       const resource = buildPaymentResourceInfo({
         resourceUrl,
         description,
@@ -75,6 +86,28 @@ export function createChargeFactory({
 
       try {
         const x402Sig = readPaymentSignature(req);
+        const binding = retry?.bind(req, origin, x402Sig);
+        const token = req.get(retryHeader);
+        if (token !== undefined) {
+          res.setHeader("Cache-Control", "no-store");
+          const receipt = req.get("PAYMENT-RESPONSE");
+          if (!binding || !retry || !receipt) {
+            return res.status(409).json({ error: "invalid_payment_retry" });
+          }
+          try {
+            if (!await retry.redeem(binding, token, receipt)) {
+              return res.status(409).json({ error: "invalid_payment_retry" });
+            }
+          } catch {
+            return res.status(503).json({ error: "payment_retry_unavailable" });
+          }
+          res.setHeader("PAYMENT-RESPONSE", receipt);
+          onHeaders(res, () => {
+            res.setHeader("Cache-Control", "no-store");
+            res.setHeader("PAYMENT-RESPONSE", receipt);
+          });
+          return next();
+        }
         if (x402Sig) {
           const paymentRequirements = buildAcceptsEntry({
             network: x402Config.network,
@@ -116,10 +149,8 @@ export function createChargeFactory({
             if (waitForSettle) {
               try {
                 const result = await settlePromise;
-                res.setHeader(
-                  "PAYMENT-RESPONSE",
-                  Buffer.from(JSON.stringify(result)).toString("base64"),
-                );
+                const receipt = Buffer.from(JSON.stringify(result)).toString("base64");
+                res.setHeader("PAYMENT-RESPONSE", receipt);
                 if (!result.success) {
                   res.setHeader("Cache-Control", "no-store");
                   return res.status(402).json({
@@ -127,6 +158,7 @@ export function createChargeFactory({
                     reason: result.errorReason ?? "settlement_failed",
                   });
                 }
+                if (binding) retry?.offer(res, binding, receipt);
                 logSettle(amount, route, result.transaction);
               } catch (error) {
                 console.error(

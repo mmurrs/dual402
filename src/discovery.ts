@@ -50,7 +50,7 @@ export function paidRoute(
   dual: Dual402Instance,
   options: PaidRouteOptions,
 ): DiscoveryRoute {
-  const { amount, paymentDescription, waitForSettle, ...route } = options;
+  const { amount, paymentDescription, waitForSettle, retryOnFailure, ...route } = options;
   assertDiscoveryRoute(route);
   return {
     ...route,
@@ -58,6 +58,7 @@ export function paidRoute(
       amount,
       description: paymentDescription ?? route.summary,
       waitForSettle,
+      retryOnFailure,
     }),
   };
 }

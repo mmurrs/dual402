@@ -96,6 +96,8 @@ export function createDual402(config: Dual402Config): Dual402Instance {
     charge: createChargeFactory({
       mppx,
       x402Config,
+      replayStore: config.mpp.store,
+      retrySecret: config.mpp.secretKey,
       getOnVerify: () => config.onVerify,
     }),
   };

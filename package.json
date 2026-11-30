@@ -36,7 +36,8 @@
     "prepare": "npm run build"
   },
   "dependencies": {
-    "mppx": "0.22.2"
+    "mppx": "0.22.2",
+    "on-headers": "1.1.0"
   },
   "engines": {
     "node": ">=22"
@@ -46,6 +47,7 @@
   },
   "devDependencies": {
     "@types/express": "^5.0.0",
+    "@types/on-headers": "1.0.4",
     "typescript": "^5.7.0"
   },
   "license": "MIT",
