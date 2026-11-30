@@ -181,6 +181,50 @@ unusable facilitator response returns HTTP 502. With `waitForSettle: false`,
 the handler proceeds after verification and the response carries no
 settlement receipt. [x402 HTTP transport](https://github.com/x402-foundation/x402/blob/315864c8cd84fe6a717b8ad062a941843a1c328a/specs/transports-v2/http.md#settlement-response-delivery)
 
+### Retry a paid lookup after a server error
+
+If an x402 payment settles and your lookup then returns `5xx`, dual402 can let
+the client run that lookup once more using the original payment. Opt in per
+route with `retryOnFailure` and keep `waitForSettle: true` (the default).
+Use it only for repeatable reads such as a bodyless `GET` or a JSON `POST`
+parsed with `express.json()`. A retried handler runs again, so leave mutations
+out.
+
+```js
+const quote = paidRoute(dual, {
+  method: "get", path: "/quote", amount: "0.02",
+  operationId: "getQuote", summary: "Public quote lookup",
+  retryOnFailure: () => "public",
+});
+```
+
+Use `"public"` only when everyone gets the same representation. For private
+lookups, authenticate before the payment middleware and return a stable scope
+from `retryOnFailure(req)` that identifies the caller, tenant, and any request
+settings that change the response. All replicas must use the same
+`mpp.secretKey` and share an explicitly configured atomic `mpp.store`. Use
+a durable store in production so spent tokens stay spent after a restart. Configure
+`BASE_URL` for the public origin when proxies use different backend hostnames.
+
+`Payment-Retry-Token` is a dual402 extension. When a paid `5xx` carries this
+header, the client can explicitly retry once within five minutes. Send the
+original `Payment-Signature` together with the `PAYMENT-RESPONSE` receipt and
+`Payment-Retry-Token` from the failed response. Use the same
+origin, path, query, method, and scope. For a `POST`, preserve `Content-Type`
+and the parsed JSON body, including key order.
+Redemption works once across all replicas and returns the original
+`PAYMENT-RESPONSE` receipt without settling again.
+
+MPP requests, successful responses, `4xx` responses, and unknown settlement
+outcomes do not receive tokens. An invalid, expired, or redeemed token cannot
+start a new charge. Clients should never fall back to making a fresh payment
+automatically.
+
+For cross-origin browser clients, expose the token and receipt in CORS and
+allow all three request headers on preflight. Each redemption writes one
+expiring replay marker. If your database retains expired markers, prune them
+as part of your existing replay-store maintenance.
+
 ## API
 
 - `createDual402(config)` validates shared x402 and MPP configuration.
@@ -196,7 +240,7 @@ settlement receipt. [x402 HTTP transport](https://github.com/x402-foundation/x40
   before they are sent to the x402 facilitator. Standard settlement `extensions`
   are included in the buyer receipt. Facilitator-only `EXTENSION-RESPONSES`
   diagnostics stay out of that receipt.
-- `dual.charge({ amount, description?, waitForSettle? })` is the lower-level
+- `dual.charge({ amount, description?, waitForSettle?, retryOnFailure? })` is the lower-level
   middleware factory when you do not need discovery metadata.
 
 For production integration details, hand the packaged agent guide to your

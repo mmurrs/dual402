@@ -1,4 +1,4 @@
-import type { RequestHandler } from "express";
+import type { Request, RequestHandler } from "express";
 import type { MppReplayStore } from "./store.js";
 
 import type {
@@ -110,6 +110,8 @@ export type ChargeOptions = {
   description?: string;
   /** Block on x402 settlement before returning the response. Default `true`. Set `false` only on low-value routes where you accept a settle failure after the response was sent. */
   waitForSettle?: boolean;
+  /** Allow one retry after a settled x402 lookup returns 5xx. Return its authenticated caller and representation scope, or "public" for a public lookup. */
+  retryOnFailure?: (req: Request) => string;
 };
 
 /** Options for `paidRoute`. Combines OpenAPI route metadata with a per-route price. */
@@ -120,6 +122,8 @@ export type PaidRouteOptions = Omit<DiscoveryRoute, "handler"> & {
   paymentDescription?: string;
   /** Block on x402 settlement before returning the response. Default `true`. */
   waitForSettle?: boolean;
+  /** Opt in to the same single-use x402 lookup retry as `charge`. */
+  retryOnFailure?: ChargeOptions["retryOnFailure"];
 };
 
 /**

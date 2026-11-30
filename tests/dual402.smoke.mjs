@@ -27,6 +27,7 @@ const VALID_CONFIG = {
 
 function makePaymentSignature({
   amount = "20000",
+  nonce = "0x1234",
   payTo = VALID_CONFIG.x402.payTo,
   network = VALID_CONFIG.x402.network,
   asset = "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
@@ -35,7 +36,7 @@ function makePaymentSignature({
 } = {}) {
   const authorization = {
     from: "0x1111111111111111111111111111111111111111",
-    nonce: "0x1234",
+    nonce,
     validAfter: "1",
     validBefore: "9999999999",
   };
@@ -1094,6 +1095,217 @@ test("x402 settlement is blocking by default", async () => {
   } finally {
     global.fetch = originalFetch;
   }
+});
+
+// Run both the merchant and its fake facilitator over HTTP, so Express writes
+// the actual status and headers before the client attempts a retry.
+async function settledLookupFixture(t, store = Store.memory()) {
+  const app = express();
+  app.use(express.json());
+  const server = await listen(app).catch((error) => {
+    if (error?.code !== "EPERM") throw error;
+    t.skip("localhost listen is not permitted in this sandbox");
+    return null;
+  });
+  if (!server) return;
+  t.after(() => closeServer(server));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const events = [];
+  const savedReceipts = new Map();
+  const receipt = {
+    success: true, transaction: `0x${"a".repeat(64)}`, network: VALID_CONFIG.x402.network,
+    payer: "0x1111111111111111111111111111111111111111", amount: "20000",
+    extensions: { example: { id: "original-facilitator-receipt", memo: "a".repeat(2500) } },
+  };
+  const state = { appStatus: 503, settlement: receipt };
+  app.post("/facilitator/verify", (_req, res) => {
+    events.push("verify");
+    res.json({ isValid: true });
+  });
+  app.post("/facilitator/settle", (_req, res) => {
+    events.push("settle");
+    res.json(state.settlement);
+  });
+  const config = {
+    mpp: { ...VALID_CONFIG.mpp, store },
+    x402: { ...VALID_CONFIG.x402, facilitatorUrl: `${origin}/facilitator` },
+  };
+  const replicas = [createDual402(config), createDual402(config)];
+  for (const method of ["get", "post"]) {
+    const handlers = replicas.map((dual) => paidRoute(dual, {
+      method, path: "/lookup", amount: "0.02", operationId: `${method}Lookup`, summary: "Transit lookup",
+      retryOnFailure: (req) => req.get("x-test-account") ?? "public",
+    }).handler);
+    let index = 0;
+    app[method](["/lookup", "/alternate"], (req, res, next) => handlers[index++ % handlers.length](req, res, next), lookup);
+  }
+  app.get("/ordinary", replicas[0].charge({ amount: "0.02" }), lookup);
+  function lookup(_req, res) {
+    events.push("lookup");
+    res.status(state.appStatus).json({ status: state.appStatus });
+  }
+  async function request({
+    path = "/lookup?station=A", method = "POST", body = { stops: ["A", "B"] },
+    signature = makePaymentSignature(), token, paymentResponse = savedReceipts.get(token),
+    account, media = "application/json", host,
+  } = {}) {
+    const headers = {};
+    if (signature) headers["Payment-Signature"] = signature;
+    if (token) headers["Payment-Retry-Token"] = token;
+    if (paymentResponse) headers["Payment-Response"] = paymentResponse;
+    if (account) headers["x-test-account"] = account;
+    if (method === "POST") headers["content-type"] = media;
+    const target = new URL(path, origin);
+    if (host) target.hostname = host;
+    const res = await fetch(target, {
+      method, headers, body: method === "POST" ? JSON.stringify(body) : undefined,
+    });
+    await res.text();
+    const offered = res.headers.get("payment-retry-token");
+    if (offered) savedReceipts.set(offered, res.headers.get("payment-response"));
+    return res;
+  }
+  return { request, state, receipt, events };
+}
+
+test("a settled x402 lookup can be retried once, for the same request, across replicas", async (t) => {
+  const fixture = await settledLookupFixture(t);
+  if (!fixture) return;
+  const { request, state, receipt, events } = fixture;
+  const failed = await request();
+  assert.equal(failed.status, 503);
+  assert.match(failed.headers.get("cache-control") ?? "", /\bno-store\b/i);
+  const token = failed.headers.get("payment-retry-token");
+  assert.ok(token);
+  const paymentResponse = failed.headers.get("payment-response");
+  assert.deepEqual(decodeBase64Json(paymentResponse), { ...receipt, txHash: receipt.transaction });
+  assert.ok(token.length < paymentResponse.length);
+  const alteredReceipt = Buffer.from(JSON.stringify({ ...receipt, amount: "1000" })).toString("base64");
+  state.appStatus = 200;
+  for (const change of [
+    { path: "/lookup?station=B" }, { path: "/alternate?station=A" },
+    { path: "/ordinary", method: "GET" }, { token: "invalid", paymentResponse },
+    { token: `${token.slice(0, -1)}${token.endsWith("A") ? "B" : "A"}`, paymentResponse },
+    { paymentResponse: null }, { paymentResponse: alteredReceipt },
+    { method: "GET" }, { body: { stops: ["B", "A"] } },
+    { account: "another-account" }, { signature: null }, { signature: makePaymentSignature({ amount: "40000" }) },
+  ]) {
+    const response = await request({ token, ...change });
+    assert.ok([400, 409].includes(response.status), `unexpected retry status ${response.status}`);
+  }
+  assert.deepEqual(events, ["verify", "settle", "lookup"]);
+  const attempts = await Promise.all([request({ token }), request({ token })]);
+  const granted = attempts.filter((attempt) => attempt.status === 200);
+  assert.equal(granted.length, 1);
+  assert.ok(attempts.some((attempt) => [400, 409].includes(attempt.status)));
+  assert.equal(granted[0].headers.get("payment-retry-token"), null);
+  assert.equal(granted[0].headers.get("payment-response"), paymentResponse);
+  assert.deepEqual(events, ["verify", "settle", "lookup", "lookup"]);
+});
+
+test("settled x402 retries expire and a second application failure earns no further retry", async (t) => {
+  const fixture = await settledLookupFixture(t);
+  if (!fixture) return;
+  const { request, events } = fixture;
+  const first = await request({ method: "GET" });
+  const token = first.headers.get("payment-retry-token");
+  assert.ok(token);
+  const failedAgain = await request({ method: "GET", token });
+  assert.equal(failedAgain.status, 503);
+  assert.equal(failedAgain.headers.get("payment-retry-token"), null);
+  assert.ok([400, 409].includes((await request({ method: "GET", token })).status));
+  assert.deepEqual(events, ["verify", "settle", "lookup", "lookup"]);
+
+  const signature = makePaymentSignature({ nonce: "0x5678" });
+  fixture.state.settlement = { ...fixture.receipt, transaction: `0x${"b".repeat(64)}` };
+  const fresh = await request({ method: "GET", signature });
+  const freshToken = fresh.headers.get("payment-retry-token");
+  assert.ok(freshToken);
+  const later = Date.now() + 301_000;
+  t.mock.method(Date, "now", () => later);
+  assert.ok([400, 409].includes((await request({ method: "GET", signature, token: freshToken })).status));
+  assert.deepEqual(events, ["verify", "settle", "lookup", "lookup", "verify", "settle", "lookup"]);
+});
+
+test("x402 only issues a retry for an opted-in application 5xx after confirmed settlement", async (t) => {
+  const fixture = await settledLookupFixture(t);
+  if (!fixture) return;
+  const { request, state, events, receipt } = fixture;
+  for (const [path, status] of [["/ordinary", 500], ["/lookup", 200], ["/lookup", 400]]) {
+    state.appStatus = status;
+    const response = await request({ method: "GET", path });
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("payment-retry-token"), null);
+  }
+  assert.deepEqual(events, Array(3).fill(["verify", "settle", "lookup"]).flat());
+  events.length = 0;
+  for (const [settlement, status] of [
+    [{ ...receipt, success: false, errorReason: "settlement_pending" }, 402],
+    [{ transaction: receipt.transaction }, 502],
+  ]) {
+    state.settlement = settlement;
+    const response = await request({ method: "GET" });
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("payment-retry-token"), null);
+  }
+  assert.deepEqual(events, ["verify", "settle", "verify", "settle"]);
+});
+
+test("unsupported POST media and unparsed bodies keep their original application failure without a retry token", async (t) => {
+  const fixture = await settledLookupFixture(t);
+  if (!fixture) return;
+  // express.json() accepts application/json by default. The +json request is
+  // valid JSON on the wire, but no middleware in this app parsed its inputs.
+  for (const media of ["text/plain", "application/transit+json"]) {
+    const response = await fixture.request({ media });
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("payment-retry-token"), null);
+  }
+  assert.deepEqual(fixture.events, ["verify", "settle", "lookup", "verify", "settle", "lookup"]);
+});
+
+test("a retry store outage fails closed without a second settlement or application call", async (t) => {
+  const store = Store.memory();
+  const fixture = await settledLookupFixture(t, {
+    get: store.get,
+    put: store.put,
+    delete: store.delete,
+    async update() { throw new Error("unavailable"); },
+  });
+  if (!fixture) return;
+  const first = await fixture.request({ method: "GET" });
+  const token = first.headers.get("payment-retry-token");
+  assert.ok(token);
+  const retry = await fixture.request({ token, method: "GET" });
+  assert.equal(retry.status, 503);
+  assert.equal(retry.headers.get("payment-retry-token"), null);
+  assert.equal(retry.headers.get("payment-required"), null);
+  assert.deepEqual(fixture.events, ["verify", "settle", "lookup"]);
+});
+
+test("retryable lookup routes require blocking settlement and an explicit shared store", () => {
+  const options = { amount: "0.02", retryOnFailure: () => "public" };
+  assert.throws(() => createDual402(VALID_CONFIG).charge({ ...options, waitForSettle: false }), /waitForSettle/i);
+  const { store, ...localMpp } = VALID_CONFIG.mpp;
+  assert.throws(() => createDual402({ ...VALID_CONFIG, mpp: localMpp }).charge(options), /store/i);
+});
+
+test("a stable BASE_URL allows retries through different internal hostnames", async (t) => {
+  const previousBase = process.env.BASE_URL;
+  process.env.BASE_URL = "https://lookup.example.test";
+  t.after(() => {
+    if (previousBase === undefined) delete process.env.BASE_URL;
+    else process.env.BASE_URL = previousBase;
+  });
+  const fixture = await settledLookupFixture(t);
+  if (!fixture) return;
+  const first = await fixture.request({ method: "GET" });
+  const token = first.headers.get("payment-retry-token");
+  assert.ok(token);
+  fixture.state.appStatus = 200;
+  const retry = await fixture.request({ method: "GET", token, host: "localhost" });
+  assert.equal(retry.status, 200);
+  assert.deepEqual(fixture.events, ["verify", "settle", "lookup", "lookup"]);
 });
 
 test("x402 blocks declined, pending and unconfirmed settlements", async (t) => {
