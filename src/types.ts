@@ -1,4 +1,5 @@
 import type { RequestHandler } from "express";
+import type { MppReplayStore } from "./store.js";
 
 import type {
   BazaarBodyType,
@@ -10,9 +11,9 @@ import type {
 /** MPP (Tempo USDC) configuration. Passed to `createDual402` as `mpp`. */
 export type MppConfig = {
   /**
-   * Tempo USDC token contract address.
-   * - Mainnet: `0x20c000000000000000000000b9537d11c60e8b50`
-   * - Testnet: `0x20c0000000000000000000000000000000000000`
+   * The single six-decimal Tempo payment token offered by this service.
+   * - Mainnet USDC.e: `0x20c000000000000000000000b9537d11c60e8b50`
+   * - Moderato testnet pathUSD: `0x20c0000000000000000000000000000000000000`
    *
    * Must align with `testnet` - mixing them will fail when mppx tries to settle.
    */
@@ -25,6 +26,8 @@ export type MppConfig = {
   realm?: string;
   /** Use Tempo testnet (chain 42431) instead of mainnet (chain 4217). Default `false`. */
   testnet?: boolean;
+  /** Atomic replay store. Production and hosted runtimes require an explicit store shared by every instance that accepts the same payments. */
+  store?: MppReplayStore;
 };
 
 /**
@@ -70,7 +73,7 @@ export type X402Config = {
   facilitatorUrl: string;
   /** USDC contract address. Defaults to the known USDC for `network`; set explicitly to use a different stablecoin. */
   asset?: `0x${string}`;
-  /** EIP-712 domain for the asset. Defaults to `{ name: "USD Coin", version: "2" }` - only override if the user explicitly knows the asset's domain differs. */
+  /** EIP-712 signing domain. Built-in USDC uses version "2" and name "USDC" on Base Sepolia or "USD Coin" on Base and Ethereum mainnet. Set explicitly for a custom asset. */
   extra?: { name: string; version: string };
   /** Facilitator fetch timeout in ms. Default `5000`. Overridable at process scope via the `X402_FACILITATOR_TIMEOUT_MS` env var. */
   timeoutMs?: number;

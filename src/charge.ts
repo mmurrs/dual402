@@ -1,4 +1,4 @@
-import type { Request, RequestHandler, Response } from "express";
+import type { Request, RequestHandler } from "express";
 
 import {
   buildAcceptsEntry,
@@ -13,8 +13,6 @@ import {
   x402Settle,
   x402Verify,
   type JsonObject,
-  type JsonSchema,
-  type BazaarRouteMetadata,
 } from "./internal/x402.js";
 import type { ChargeOptions, DualChargeHandler, OnVerify, ResolvedX402Config } from "./types.js";
 
@@ -118,34 +116,24 @@ export function createChargeFactory({
             if (waitForSettle) {
               try {
                 const result = await settlePromise;
-                applyReceiptHeader(
-                  res,
-                  x402Config.network,
-                  result.txHash,
-                  result.extensionResponses ?? verified.extensionResponses,
+                res.setHeader(
+                  "PAYMENT-RESPONSE",
+                  Buffer.from(JSON.stringify(result)).toString("base64"),
                 );
-                logSettle(amount, route, result.txHash);
+                if (!result.success) {
+                  res.setHeader("Cache-Control", "no-store");
+                  return res.status(402).json({
+                    error: "payment_settle_failed",
+                    reason: result.errorReason ?? "settlement_failed",
+                  });
+                }
+                logSettle(amount, route, result.transaction);
               } catch (error) {
                 console.error(
                   `[PAY] x402 settle FAILED amount=${amount} route=${route} err=${errorMessage(error)}`,
                 );
-                attachFallbackPaymentRequired(res, {
-                  req,
-                  route,
-                  network: x402Config.network,
-                  amountRaw,
-                  asset: x402Config.asset,
-                  payTo: x402Config.payTo,
-                  description,
-                  extra: x402Config.extra,
-                  inputSchema,
-                  outputSchema,
-                  bazaarMetadata,
-                  method,
-                  serviceName: handler._dualServiceName,
-                  tags,
-                  iconUrl: handler._dualIconUrl,
-                });
+                // The outcome is unknown. A fresh challenge could prompt a second payment.
+                res.setHeader("Cache-Control", "no-store");
                 return res.status(502).json({
                   error: "payment_settle_failed",
                   reason: sanitizeLogValue(errorMessage(error), 200),
@@ -153,18 +141,21 @@ export function createChargeFactory({
               }
             } else {
               settlePromise
-                .then((result) => logSettle(amount, route, result.txHash))
+                .then((result) => {
+                  if (result.success) {
+                    logSettle(amount, route, result.transaction);
+                  } else {
+                    const reason = result.errorReason ?? "settlement_failed";
+                    console.error(
+                      `[PAY] x402 settle FAILED route=${route} reason=${sanitizeLogValue(reason)}`,
+                    );
+                  }
+                })
                 .catch((error) => {
                   console.error(
                     `[PAY] x402 settle FAILED amount=${amount} route=${route} err=${errorMessage(error)}`,
                   );
                 });
-              applyReceiptHeader(
-                res,
-                x402Config.network,
-                verified.txHash,
-                verified.extensionResponses,
-              );
             }
 
             return next();
@@ -252,77 +243,6 @@ function readPaymentSignature(req: Request): string {
   const value = req.headers["payment-signature"] ?? req.headers["x-payment"];
   const header = Array.isArray(value) ? value[0] : value;
   return typeof header === "string" ? header.trim() : "";
-}
-
-function applyReceiptHeader(
-  res: Response,
-  network: string,
-  txHash: string | undefined,
-  extensionResponses?: JsonObject,
-): void {
-  if (txHash && !res.headersSent) {
-    res.setHeader(
-      "PAYMENT-RESPONSE",
-      Buffer.from(
-        JSON.stringify({
-          success: true,
-          txHash,
-          network,
-          ...(extensionResponses && { extensionResponses }),
-        }),
-      ).toString("base64"),
-    );
-  }
-}
-
-function attachFallbackPaymentRequired(
-  res: Response,
-  args: {
-    req: Request;
-    route: string;
-    network: string;
-    amountRaw: string;
-    asset: string;
-    payTo: string;
-    description?: string;
-    extra: { name: string; version: string };
-    inputSchema?: JsonSchema;
-    outputSchema?: JsonSchema;
-    bazaarMetadata?: BazaarRouteMetadata;
-    method: string;
-    serviceName?: string;
-    tags?: string[];
-    iconUrl?: string;
-  },
-): void {
-  if (res.headersSent) return;
-  try {
-    res.setHeader(
-      "PAYMENT-REQUIRED",
-      Buffer.from(
-        JSON.stringify(
-          buildPaymentRequired({
-            network: args.network,
-            amountRaw: args.amountRaw,
-            asset: args.asset,
-            payTo: args.payTo,
-            resourceUrl: `${resolveBaseUrl(args.req)}${args.route}`,
-            description: args.description,
-            extra: args.extra,
-            inputSchema: args.inputSchema,
-            outputSchema: args.outputSchema,
-            ...args.bazaarMetadata,
-            serviceName: args.serviceName,
-            tags: args.tags,
-            iconUrl: args.iconUrl,
-            method: args.method,
-          }),
-        ),
-      ).toString("base64"),
-    );
-  } catch {
-    // best effort
-  }
 }
 
 function logSettle(amount: string, route: string, txHash?: string): void {

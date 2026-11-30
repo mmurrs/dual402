@@ -39,10 +39,20 @@ export type BazaarRouteMetadata = {
 export type VerifyResult = {
   valid: boolean;
   reason?: string;
-  txHash?: string;
   payload?: JsonObject;
   paymentRequirements?: JsonObject;
-  extensionResponses?: JsonObject;
+};
+
+export type SettlementReceipt = {
+  success: boolean;
+  transaction: string;
+  network: string;
+  txHash?: string;
+  payer?: string;
+  amount?: string;
+  errorReason?: string;
+  errorMessage?: string;
+  extensions?: JsonObject;
 };
 
 type CdpAuthLike = Readonly<{
@@ -866,8 +876,6 @@ export async function x402Verify(
     if (!data) {
       return { valid: false, reason: "facilitator_bad_json" };
     }
-    const extensionResponses = parseExtensionResponses(res.headers);
-
     const valid = data.isValid === true || data.valid === true;
     const rawReason =
       typeof data.invalidReason === "string"
@@ -891,10 +899,8 @@ export async function x402Verify(
     return {
       valid,
       reason: valid ? undefined : rawReason ?? "facilitator_rejected",
-      txHash: typeof data.txHash === "string" ? data.txHash : undefined,
       payload: valid ? wirePayload : undefined,
       paymentRequirements: valid ? wireRequirements : undefined,
-      ...(extensionResponses && { extensionResponses }),
     };
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") {
@@ -912,63 +918,56 @@ export async function x402Settle(
   payload: JsonObject,
   facilitatorUrl: string,
   timeoutMs: number,
-  paymentRequirements: JsonObject | PaymentRequirements | undefined,
+  paymentRequirements: JsonObject | PaymentRequirements,
   cdpAuth: CdpAuthLike,
   options: {
     resource?: PaymentResourceInfo;
     extensions?: JsonObject;
   } = {},
-): Promise<{ txHash?: string; extensionResponses?: JsonObject } & JsonObject> {
+): Promise<SettlementReceipt> {
   const wirePayload = canonicalizePaymentPayload(payload, {
     fallbackResource:
       options.resource ?? resourceInfoFromRequirements(paymentRequirements),
     serverExtensions: options.extensions,
   });
-  const wireRequirements = canonicalizeRequirements(paymentRequirements);
-  const body =
-    wireRequirements && paymentRequirements
-      ? {
-          x402Version: 2,
-          paymentPayload: wirePayload,
-          paymentRequirements: wireRequirements,
-        }
-      : { payload };
-
   const res = await fetchJsonWithTimeout(
     `${facilitatorUrl}/settle`,
-    body,
+    {
+      x402Version: 2,
+      paymentPayload: wirePayload,
+      paymentRequirements: canonicalizeRequirements(paymentRequirements),
+    },
     timeoutMs,
     cdpAuth,
   );
 
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`facilitator /settle ${res.status}: ${text.slice(0, 200)}`);
+  const data = asObject(await res.json().catch(() => null));
+  if (typeof data?.success !== "boolean" || (!res.ok && data.success)) {
+    throw new Error(`facilitator /settle returned an invalid outcome (HTTP ${res.status})`);
   }
-
-  const data = asObject(await res.json().catch(() => ({}))) ?? {};
-  const extensionResponses = parseExtensionResponses(res.headers);
+  // Older facilitators use txHash and omit network. Bind those receipts to the requested chain.
+  const transaction = data.transaction ?? data.txHash;
+  const network = data.network ?? paymentRequirements.network;
+  if (
+    typeof transaction !== "string" ||
+    typeof network !== "string" ||
+    network !== paymentRequirements.network ||
+    (!transaction && (data.success || data.errorReason === "settlement_pending"))
+  ) {
+    throw new Error("facilitator /settle returned an invalid transaction or network");
+  }
+  const extensions = asObject(data.extensions);
   return {
-    ...data,
-    txHash:
-      typeof data.transaction === "string"
-        ? data.transaction
-        : typeof data.txHash === "string"
-          ? data.txHash
-          : undefined,
-    ...(extensionResponses && { extensionResponses }),
+    success: data.success,
+    transaction,
+    network,
+    ...(transaction && { txHash: transaction }),
+    ...(typeof data.payer === "string" && { payer: data.payer }),
+    ...(typeof data.amount === "string" && { amount: data.amount }),
+    ...(!data.success && typeof data.errorReason === "string" && { errorReason: data.errorReason }),
+    ...(!data.success && typeof data.errorMessage === "string" && { errorMessage: data.errorMessage }),
+    ...(extensions && { extensions }),
   };
-}
-
-function parseExtensionResponses(headers: Headers): JsonObject | undefined {
-  const value = headers.get("extension-responses");
-  if (!value) return undefined;
-
-  try {
-    return asObject(JSON.parse(Buffer.from(value, "base64").toString("utf8"))) ?? undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 export function extractRequestBodySchema(

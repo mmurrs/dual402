@@ -5,7 +5,7 @@
 Both protocols share HTTP 402 but differ at the header level:
 
 ```
-                x402 (Coinbase)                    MPP (Stripe/Tempo)
+                x402                               MPP (Tempo charge)
                 ──────────────                     ──────────────────
 Challenge:      PAYMENT-REQUIRED header            WWW-Authenticate: Payment ...
                 (base64 JSON blob)                 (RFC 9110 auth-params)
@@ -15,17 +15,16 @@ Credential:     PAYMENT-SIGNATURE header           Authorization: Payment base64
                 X-PAYMENT (v1 legacy)
 
 Receipt:        PAYMENT-RESPONSE header            Payment-Receipt header
-                (base64 JSON: txHash + network)    (method-specific receipt)
+                (settlement JSON in base64)        (method-specific receipt)
 
-Verification:   External facilitator               Stateless HMAC + on-chain
-                (POST /verify, POST /settle)       (no external service needed)
+Verification:   External facilitator               HMAC-bound challenge, Tempo RPC
+                (POST /verify, POST /settle)       and atomic replay store
 
 Discovery:      /.well-known/x402                  /openapi.json (OpenAPI spec)
 
 Chains:         EVM networks via configured facilitator  Tempo (primary)
 
-Spec:           github.com/coinbase/x402           IETF draft + github.com/tempoxyz/mpp-specs
-                Linux Foundation (April 2026)
+Spec:           github.com/x402-foundation/x402    mpp.dev
 ```
 
 ### What's identical
@@ -40,7 +39,7 @@ Spec:           github.com/coinbase/x402           IETF draft + github.com/tempo
 
 1. **Header names** -- The detection signal. Check which header the client sent.
 2. **Challenge serialization** -- x402 is a base64 JSON blob. MPP is RFC 9110 auth-params.
-3. **Verification model** -- x402 delegates to a facilitator service. MPP is stateless (HMAC-bound IDs mean the server never stores challenges).
+3. **Verification model** -- x402 delegates to a facilitator service. Tempo charge binds the challenge to the server secret and records accepted payments in an atomic store.
 4. **Receipt attachment** -- Different header names, different formats.
 
 ## Middleware Design
@@ -51,7 +50,7 @@ The middleware is a thin wrapper that:
 1. Detects which protocol the client speaks (by header inspection)
 2. Routes to the correct verifier
 3. Produces a unified "paid" signal
-4. On 402, emits BOTH challenges so any client can pay
+4. On an unpaid request, emits both challenges so a client can choose how to pay
 
 ### Data flow
 
@@ -68,6 +67,7 @@ The middleware is a thin wrapper that:
                     │               │               │
                     ▼               ▼               ▼
               x402 verify     MPP verify       Intercept res.status(402)
+               + settle
               (facilitator)   (mppx)           → add x402 PAYMENT-REQUIRED
                     │               │           → mppx adds WWW-Authenticate
                     ▼               ▼               ▼
@@ -75,6 +75,21 @@ The middleware is a thin wrapper that:
                + PAYMENT-
                  RESPONSE
 ```
+
+On the default x402 path, `next()` runs after a confirmed settlement. A
+decline or pending transaction returns a failure receipt. If an app opts
+into asynchronous settlement, the response carries no settlement receipt.
+The Tempo path verifies the configured token and checks replay state across
+the merchant’s instances. [Payment handling](src/charge.ts) ·
+[Tempo configuration](src/express.ts) · [Current configuration examples](README.md#config)
+
+## Original design notes
+
+The following sketches document the initial proposal. For the implemented
+API and wire behavior, use the code and configuration links above.
+
+<details>
+<summary>Show design sketches, migration example, and original roadmap</summary>
 
 ### Configuration
 
@@ -415,3 +430,5 @@ X402_NETWORK=eip155:84532     # CAIP-2 format (Base Sepolia)
 1. **v0.1** -- Validate on FindMeA (this repo, private)
 2. **v0.2** -- Extract into standalone npm package
 3. **v1.0** -- Open-source release with Express + Hono adapters
+
+</details>

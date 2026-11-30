@@ -48,10 +48,13 @@ export function resolveX402Config(config: Dual402Config): ResolvedX402ConfigResu
     Number.isFinite(config.x402.timeoutMs) && Number(config.x402.timeoutMs) > 0
       ? Number(config.x402.timeoutMs)
       : DEFAULT_FACILITATOR_TIMEOUT_MS;
-  const extra =
-    config.x402.extra && typeof config.x402.extra === "object"
-      ? Object.freeze({ ...config.x402.extra })
-      : Object.freeze({ name: "USD Coin", version: "2" });
+  const isSepoliaUsdc = config.x402.network === "eip155:84532" &&
+    x402Asset.toLowerCase() === USDC_BY_NETWORK["eip155:84532"].toLowerCase();
+  const extra = Object.freeze({
+    name: isSepoliaUsdc ? "USDC" : "USD Coin",
+    version: "2",
+    ...config.x402.extra,
+  });
 
   let cdpAuth: ResolvedX402Config["cdpAuth"] = null;
   if (config.x402.cdpAuth) {
@@ -118,13 +121,20 @@ export function assertDual402Config(config: Dual402Config): void {
   if (!EVM_ADDR_RE.test(config.mpp.currency)) {
     throw new Error(
       `dual402: mpp.currency (env USDC_TEMPO) must be an EVM token address, got ${JSON.stringify(config.mpp.currency)}. ` +
-        "Use the Tempo USDC contract for your target network: testnet 0x20c0...0000, mainnet 0x20c0...e8b50.",
+        "Examples: Moderato testnet pathUSD 0x20c0...0000, mainnet USDC.e 0x20c0...e8b50.",
     );
   }
   if (!EVM_ADDR_RE.test(config.mpp.recipient)) {
     throw new Error(
       `dual402: mpp.recipient (env MPP_RECIPIENT) must be an EVM address, got ${JSON.stringify(config.mpp.recipient)}.`,
     );
+  }
+  const store = config.mpp.store;
+  if (store !== undefined && (
+    !store || typeof store.get !== "function" || typeof store.put !== "function" ||
+    typeof store.delete !== "function" || typeof store.update !== "function"
+  )) {
+    throw new Error("dual402: mpp.store must implement get, put, delete and atomic update.");
   }
   if (String(config.x402.network).startsWith("eip155:") && !EVM_ADDR_RE.test(config.x402.payTo)) {
     throw new Error(

@@ -30,7 +30,7 @@ MPP_RECIPIENT=
 MPP_REALM=
 MPP_TESTNET=true
 USDC_TEMPO=0x20c0000000000000000000000000000000000000
-# Tempo mainnet USDC: 0x20c000000000000000000000b9537d11c60e8b50
+# Tempo mainnet USDC.e: 0x20c000000000000000000000b9537d11c60e8b50
 
 # x402
 X402_PAYEE_ADDRESS=
@@ -98,6 +98,7 @@ const dual = createDual402({
     currency: requiredEnv("USDC_TEMPO"),
     recipient: requiredEnv("MPP_RECIPIENT"),
     secretKey: requiredEnv("MPP_SECRET_KEY"),
+    // Hosted deployments must supply a replay store. See the guide below.
     realm: process.env.MPP_REALM,
     testnet: process.env.MPP_TESTNET === "true",
   },
@@ -163,14 +164,20 @@ dualDiscovery(app, dual, {
 human-readable label that ends up in the MPP `WWW-Authenticate` header. If
 omitted, dual402 reuses `summary`.
 
+For a production deployment, configure `mpp.store` on startup. Use the same
+durable atomic store across replicas and restarts. For a PostgreSQL-backed
+app, import `Store` from `dual402` and pass `store: Store.postgres(pool)` in
+`mpp`. [Production example](./README.md#upgrading-the-mpp-integration)
+
 `dualDiscovery` also binds Bazaar metadata to CDP verify/settle payloads. The
 generated `extensions.bazaar.info` is built with a matching Draft 2020-12 schema;
 use explicit `bazaar` examples for marketplace-facing routes with complex JSON
 Schemas. `serviceName` / `tags` / `iconUrl` are sanitized to the Bazaar
-service-metadata limits before being advertised. If the facilitator returns an
-`EXTENSION-RESPONSES` header, dual402 copies it into the `PAYMENT-RESPONSE`
-receipt as `extensionResponses` so you can see Bazaar `processing` / `rejected`
-statuses while testing.
+service-metadata limits before being advertised. Facilitator-only
+`EXTENSION-RESPONSES` diagnostics are excluded from buyer receipts.
+Read the settlement `transaction` and `network` from `PAYMENT-RESPONSE`.
+If `errorReason` is `settlement_pending`, reconcile the transaction before
+deciding whether to retry.
 
 ## Middleware Ordering
 
@@ -255,14 +262,15 @@ curl "http://localhost:8080/.well-known/x402"
   scoped `.env.test` instead of inline `||` fallbacks in the boot code.
 - **Keep merchant wallets separate from payer wallets.** Self-transfers fail
   on common facilitators.
-- **Keep `USDC_TEMPO` and `MPP_TESTNET` aligned.** Testnet Tempo USDC with
-  `MPP_TESTNET=true`; mainnet Tempo USDC with `MPP_TESTNET=false`. Mixing
+- **Keep `USDC_TEMPO` and `MPP_TESTNET` aligned.** Use Moderato pathUSD with
+  `MPP_TESTNET=true` and mainnet USDC.e with `MPP_TESTNET=false`. Mixing
   them can boot but fail when clients try to pay.
 - **Do not use `https://x402.org/facilitator` for Base mainnet.** It is the
   testnet facilitator. Use Coinbase's CDP facilitator with `cdpAuth`.
   `createDual402()` rejects this combination at startup.
-- **Leave x402 USDC metadata as `{ name: "USD Coin", version: "2" }`** unless
-  the user explicitly knows they need a different EIP-712 domain.
+- **Use the token’s actual x402 signing domain.** Built-in USDC uses `USDC`
+  on Base Sepolia and `USD Coin` on Base and Ethereum mainnet, all at version
+  `2`. Supply `x402.extra` for a custom six-decimal EIP-3009 asset.
 - **Set `BASE_URL` in production.** When the app runs behind a proxy or a
   custom domain, the request `Host` header is the internal hostname; without
   `BASE_URL`, discovery and challenge `resource` URLs will be wrong.

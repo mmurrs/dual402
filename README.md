@@ -53,6 +53,7 @@ const dual = createDual402({
     currency: requiredEnv("USDC_TEMPO"),
     recipient: requiredEnv("MPP_RECIPIENT"),
     secretKey: requiredEnv("MPP_SECRET_KEY"),
+    // For deployment, also configure the shared replay store described below.
     testnet: process.env.MPP_TESTNET === "true",
   },
   x402: {
@@ -141,6 +142,45 @@ CDP_API_KEY_SECRET=...
 mainnet with the public Sepolia facilitator and CDP facilitator usage without
 CDP credentials.
 
+### Upgrading the MPP integration
+
+This revision uses `mppx@0.22.2`. The local quickstart uses a process-local
+replay store. In production and on hosted runtimes detected by mppx, configure
+`mpp.store` before upgrading. Every replica must share the same atomic store
+so a payment accepted by one instance is remembered by the others.
+
+For a service using PostgreSQL, install `pg` in the host app and add the store
+to its existing MPP configuration:
+
+```js
+import { Pool } from "pg";
+import { Store } from "dual402";
+
+const pool = new Pool({ connectionString: requiredEnv("DATABASE_URL") });
+const mpp = { ...existingMppConfig, store: Store.postgres(pool) };
+const dual = createDual402({ mpp, x402: existingX402Config });
+```
+
+The pool and `dual` instance live for the lifetime of the app. The configured
+Tempo token is the one the client is offered. The environment example uses
+pathUSD on Moderato testnet. [mppx storage adapters](https://github.com/wevm/mppx/blob/mppx%400.22.2/src/Store.ts)
+
+### Reading an x402 receipt
+
+The built-in USDC signing domain is `USDC` on Base Sepolia and `USD Coin`
+on Base and Ethereum mainnet, each at version `2`. If your Sepolia app
+explicitly set `extra.name` to `USD Coin`, remove that override for the built-in
+asset. [Reference token domains](https://github.com/x402-foundation/x402/blob/315864c8cd84fe6a717b8ad062a941843a1c328a/typescript/packages/mechanisms/evm/src/defaultAssets.ts#L40-L67)
+
+By default, the paid handler runs after settlement succeeds. Decode the
+base64 JSON in `PAYMENT-RESPONSE` and read `success`, `transaction`, and
+`network`. `txHash` remains an alias when a hash is present. A declined
+settlement returns HTTP 402 with a failure receipt. For `settlement_pending`,
+reconcile the returned transaction on its network before retrying. An
+unusable facilitator response returns HTTP 502. With `waitForSettle: false`,
+the handler proceeds after verification and the response carries no
+settlement receipt. [x402 HTTP transport](https://github.com/x402-foundation/x402/blob/315864c8cd84fe6a717b8ad062a941843a1c328a/specs/transports-v2/http.md#settlement-response-delivery)
+
 ## API
 
 - `createDual402(config)` validates shared x402 and MPP configuration.
@@ -153,9 +193,9 @@ CDP credentials.
   `GET /.well-known/x402`. Set `serviceName`, `tags`, and `iconUrl` to surface
   Bazaar-style identity metadata in the x402 `resource` object and discovery
   manifest. These fields are sanitized to the Bazaar service-metadata limits
-  before they are sent to the x402 facilitator. When the facilitator returns
-  `EXTENSION-RESPONSES`, dual402 includes it in the `PAYMENT-RESPONSE` receipt
-  as `extensionResponses` for Bazaar indexing diagnostics.
+  before they are sent to the x402 facilitator. Standard settlement `extensions`
+  are included in the buyer receipt. Facilitator-only `EXTENSION-RESPONSES`
+  diagnostics stay out of that receipt.
 - `dual.charge({ amount, description?, waitForSettle? })` is the lower-level
   middleware factory when you do not need discovery metadata.
 
